@@ -5,18 +5,41 @@ from datetime import datetime, timedelta
 
 st.set_page_config(page_title="회사채 조회", page_icon="📈", layout="centered")
 
-BASE = "https://apis.data.go.kr/1160100/service"
+BASE = "https://apis.data.go.kr/1160100"
 KEY = st.secrets["DATA_GO_KR_KEY"]   # Streamlit Cloud의 Secrets에서 읽음
+
+# 금융위원회 API는 `_V2` 주소 체계로 바뀌었습니다. 새 주소를 먼저 시도하고,
+# "없는 서비스"(코드 12)가 나오면 예전 주소로 한 번 더 시도합니다.
+# (path, 발행인명 파라미터 이름) — V2는 bondIsurNm, 예전 주소는 bondIssurNm
+BOND_BASIC_ENDPOINTS = [
+    ("GetBondIssuInfoService_V2/getBondBasiInfo_V2", "bondIsurNm"),
+    ("service/GetBondIssuInfoService/getBondBasiInfo", "bondIssurNm"),
+]
+BOND_PRICE_ENDPOINTS = [
+    "GetBondSecuritiesInfoService_V2/getBondPriceInfo_V2",
+    "service/GetBondSecuritiesInfoService/getBondPriceInfo",
+]
+
+
+class ServiceMissing(RuntimeError):
+    """data.go.kr가 'NO_OPENAPI_SERVICE_ERROR'(코드 12)로 응답한 경우"""
 
 
 def call_api(path: str, params: dict) -> list:
     """공공데이터포털 API 호출 후 item 리스트 반환"""
     p = {"serviceKey": KEY, "resultType": "json", "pageNo": 1, **params}
-    r = requests.get(f"{BASE}/{path}", params=p, timeout=20)
+    r = requests.get(f"{BASE}/{path}", params=p, timeout=30)
+    if "NO_OPENAPI_SERVICE_ERROR" in r.text:
+        raise ServiceMissing(path)
     try:
-        body = r.json()["response"]["body"]
+        resp = r.json()["response"]
+        body = resp["body"]
     except (ValueError, KeyError):
-        raise RuntimeError(f"API 응답 오류: {r.text[:300]}")
+        raise RuntimeError(f"API 응답 오류 ({path}): {r.text[:300]}")
+    code = str(resp.get("header", {}).get("resultCode", "00"))
+    if code != "00":
+        msg = resp.get("header", {}).get("resultMsg", "")
+        raise RuntimeError(f"API 오류 ({path}): {code} {msg}")
     items = body.get("items") or {}
     if isinstance(items, str):
         return []
@@ -27,8 +50,16 @@ def call_api(path: str, params: dict) -> list:
 @st.cache_data(ttl=6 * 3600)   # 6시간 캐시
 def get_bonds(company: str) -> list:
     """발행인명으로 만기 전 채권 목록 (ISIN 중복 제거)"""
-    items = call_api("GetBondIssuInfoService/getBondBasiInfo",
-                     {"numOfRows": 1000, "bondIssurNm": company})
+    items = None
+    for path, name_key in BOND_BASIC_ENDPOINTS:
+        try:
+            items = call_api(path, {"numOfRows": 1000, name_key: company})
+            break
+        except ServiceMissing:
+            continue
+    if items is None:
+        raise RuntimeError("채권기본정보 API 주소를 찾을 수 없습니다. "
+                           "data.go.kr 상세 페이지에서 호출 주소를 확인해 주세요.")
     today = datetime.today().strftime("%Y%m%d")
     latest = {}
     for b in items:
@@ -44,8 +75,17 @@ def get_bonds(company: str) -> list:
 def get_prices(isin: str, days: int = 30) -> list:
     """최근 N일 장내 시세 (날짜 오름차순)"""
     start = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
-    items = call_api("GetBondSecuritiesInfoService/getBondPriceInfo",
-                     {"numOfRows": 100, "isinCd": isin, "beginBasDt": start})
+    items = None
+    for path in BOND_PRICE_ENDPOINTS:
+        try:
+            items = call_api(path, {"numOfRows": 100, "isinCd": isin,
+                                    "beginBasDt": start})
+            break
+        except ServiceMissing:
+            continue
+    if items is None:
+        raise RuntimeError("채권시세정보 API 주소를 찾을 수 없습니다. "
+                           "data.go.kr 상세 페이지에서 호출 주소를 확인해 주세요.")
     return sorted(items, key=lambda x: x.get("basDt", ""))
 
 
@@ -72,19 +112,24 @@ if company:
 
     rows = []
     progress = st.progress(0, text="시세 조회 중...")
-    for i, b in enumerate(bonds):
-        prices = get_prices(b["isinCd"])
-        last = prices[-1] if prices else None
-        rows.append({
-            "종목명": b.get("isinCdNm") or b["isinCd"],
-            "만기": fmt_date(b.get("bondExprDt")),
-            "표면금리(%)": b.get("bondSrfcInrt"),
-            "최근가(원)": last.get("clprPrc") if last else "거래 없음",
-            "수익률(%)": last.get("clprBnfRt") if last else "-",
-            "기준일": fmt_date(last.get("basDt")) if last else "-",
-            "ISIN": b["isinCd"],
-        })
-        progress.progress((i + 1) / len(bonds), text="시세 조회 중...")
+    try:
+        for i, b in enumerate(bonds):
+            prices = get_prices(b["isinCd"])
+            last = prices[-1] if prices else None
+            rows.append({
+                "종목명": b.get("isinCdNm") or b["isinCd"],
+                "만기": fmt_date(b.get("bondExprDt")),
+                "표면금리(%)": b.get("bondSrfcInrt"),
+                "최근가(원)": last.get("clprPrc") if last else "거래 없음",
+                "수익률(%)": last.get("clprBnfRt") if last else "-",
+                "기준일": fmt_date(last.get("basDt")) if last else "-",
+                "ISIN": b["isinCd"],
+            })
+            progress.progress((i + 1) / len(bonds), text="시세 조회 중...")
+    except RuntimeError as e:
+        progress.empty()
+        st.error(str(e))
+        st.stop()
     progress.empty()
 
     st.subheader(f"{company} · 만기 전 회사채 {len(rows)}건")
